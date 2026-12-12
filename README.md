@@ -4,7 +4,8 @@ A Java and Spring Boot REST API for recording income and expense transactions. T
 
 ## Features
 
-- Create, list, retrieve, update, and delete transactions.
+- Create, list, retrieve, update, and delete transactions asynchronously.
+- Compare monthly income, expenses, and balance using parallel database reads.
 - Store descriptions, amounts, transaction types, categories, and dates.
 - Validate requests with Jakarta Bean Validation.
 - Return JSON field errors for invalid requests and HTTP 404 for missing transaction IDs.
@@ -48,12 +49,13 @@ This configuration is intended for local development.
 | --- | --- | --- |
 | GET | `/api/hello` | Plain text: `Budget tracker API is running` |
 | GET | `/api/transactions` | All transactions as a JSON array |
+| GET | `/api/transactions/monthly-comparison?month=2026-10&compareTo=2026-09` | Income, expenses, and balance for both months |
 | GET | `/api/transactions/{id}` | One transaction, or 404 |
 | POST | `/api/transactions` | Create a transaction and return it |
 | PUT | `/api/transactions/{id}` | Replace all editable fields, or 404 |
 | DELETE | `/api/transactions/{id}` | Delete a transaction, or 404 |
 
-Successful operations currently return HTTP 200; DELETE returns an empty body. POST does not explicitly return 201, and DELETE does not explicitly return 204.
+Successful operations return HTTP 200. DELETE returns an empty body.
 
 ### Request fields
 
@@ -101,6 +103,18 @@ A missing transaction returns an error object such as:
 
 Bean Validation failures return HTTP 400 with a map from field names to validation messages. Malformed JSON and invalid enum values use Spring's default error handling.
 
+## Asynchronous execution
+
+Transaction endpoints return a `CompletableFuture` so Spring MVC can release the servlet thread while a dedicated worker handles blocking JPA calls. The executor runs up to four jobs at a time and queues up to 32. Requests receive HTTP 503 when the executor cannot accept a job.
+
+PUT and DELETE lock the affected row inside a database transaction. Concurrent writes to the same row take turns. If the first operation deletes the row, the next operation returns HTTP 404.
+
+Monthly comparison submits one aggregation query per distinct month and joins the two results with `thenCombine`. Both query parameters use `YYYY-MM`. Empty months return zero totals. Each month is read in its own transaction, so writes committed during a comparison may be visible to just one query.
+
+```bash
+curl 'http://localhost:8080/api/transactions/monthly-comparison?month=2026-10&compareTo=2026-09'
+```
+
 ## Structure
 
 ```text
@@ -108,15 +122,17 @@ budget-tracker-api/
   pom.xml
   src/main/java/com/denys/budgettracker/
     BudgetTrackerApiApplication.java
+    config/         Bounded transaction executor
     controller/     HTTP endpoints
     dto/            Validated requests and response records
     exception/      Missing-record and validation error handling
     model/          JPA entity and INCOME/EXPENSE enum
     repository/     Spring Data JPA repository
-    service/        CRUD logic and entity-to-DTO mapping
+    service/        Transaction boundaries, CRUD, and monthly totals
   src/main/resources/application.properties
   src/test/java/com/denys/budgettracker/
     BudgetTrackerApiApplicationTests.java
+    AsyncTransactionTests.java
 ```
 
 ## Tests
@@ -127,8 +143,8 @@ From `budget-tracker-api/`:
 mvn test
 ```
 
-The committed test is a Spring Boot application-context loading test. Endpoint, validation, and service behavior do not yet have dedicated tests.
+The tests cover asynchronous HTTP dispatch, CRUD status codes, validation, concurrent deletes, monthly totals, and overlapping comparison tasks.
 
 ## Current scope
 
-The project provides transaction CRUD. It does not currently implement authentication, per-user accounts, balance/statistics endpoints, category/date filters, pagination, CSV export, or a frontend. The default H2 database is not durable storage.
+The project provides transaction CRUD and monthly comparisons. Authentication, per-user accounts, category/date filters, pagination, CSV export, and a frontend are outside the current scope. The default in-memory H2 database discards data at shutdown.
